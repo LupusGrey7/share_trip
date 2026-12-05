@@ -153,6 +153,10 @@ UI: http://localhost:3000 → папка **`Share_Trip`** (автозагруз�
 `http_status_codes_go.json` — дашборд по кодам ответа; для ревью 4xx/5xx открывай в Grafana **HTTP Status Codes**.
 
 ---
+### Как расследовать: "уведомление не пришло"
+#TO DO 15\10\26
+
+---
 ### Надёжная доставка TripPublished (outbox)
 
 `PATCH .../moveTripDraft-ToPublish` в **одной TX**: trip → `published` + строка в `outbox_events` (`status=pending`). Ответ **200** не ждёт Kafka.
