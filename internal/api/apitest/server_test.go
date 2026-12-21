@@ -3,17 +3,15 @@ package apitest
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"log"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"go.uber.org/mock/gomock"
 	"job4j.ru/share_trip/internal/observability/metrics"
 
 	"job4j.ru/share_trip/internal/trip/usecase"
@@ -29,7 +27,8 @@ import (
 	"job4j.ru/share_trip/internal/storage"
 
 	"job4j.ru/share_trip/internal/api/apitest/fixtures"
-	client "job4j.ru/share_trip/internal/clients/http/contract"
+	contracts "job4j.ru/share_trip/internal/clients/http/contract"
+	"job4j.ru/share_trip/internal/clients/http/contract/mocks"
 
 	"job4j.ru/share_trip/internal/trip/service"
 )
@@ -47,14 +46,39 @@ var (
 	testApp       *fiber.App
 	testContainer *postgres.PostgresContainer
 
-	contractStubMu      sync.Mutex
-	contractStubHandler http.HandlerFunc
-	contractStubServer  *httptest.Server
+	// contractClientCurrent — кого вызывает TripService в этом тесте.
+	// По умолчанию allowAll (как раньше stub allowed:true). UseContractMock подменяет на MockContractClient.
+	contractClientMu      sync.Mutex
+	contractClientCurrent contracts.ContractClient = allowAllContract{}
 
 	// itSerial — общий TestMain app + Keycloak/Contract stubs не изолированы между тестами.
 	// Job4j CI требует t.Parallel() (paralleltest); сериализуем тело IT, чтобы stubs не гонялись.
 	itSerial sync.Mutex
 )
+
+// switchingContractClient — тонкая обёртка: один раз передаём в TripService в TestMain,
+// а «настоящий» клиент меняем на тест через UseContractMock (как раньше UseContractStub для httptest).
+type switchingContractClient struct{}
+
+func (switchingContractClient) CheckAvailableService(
+	ctx context.Context,
+	req contracts.CheckServiceRequest,
+) (contracts.CheckResult, error) {
+	contractClientMu.Lock()
+	client := contractClientCurrent
+	contractClientMu.Unlock()
+	return client.CheckAvailableService(ctx, req)
+}
+
+// allowAllContract — дефолт для тестов, которым Contract не важен (create/publish).
+type allowAllContract struct{}
+
+func (allowAllContract) CheckAvailableService(
+	context.Context,
+	contracts.CheckServiceRequest,
+) (contracts.CheckResult, error) {
+	return contracts.CheckResult{Allowed: true, Reason: "ok"}, nil
+}
 
 // lockIT берёт пакетный mutex на время subtest (Unlock в Cleanup).
 // Вызывать в начале каждого t.Run после t.Parallel().
@@ -64,24 +88,23 @@ func lockIT(t *testing.T) {
 	t.Cleanup(itSerial.Unlock)
 }
 
-// UseContractStub sets Contract httptest behavior for this test and restores default (allowed:true).
-func UseContractStub(t *testing.T, handler http.HandlerFunc) {
+// UseContractMock ставит MockContractClient (mockgen) на время теста и возвращает его для EXPECT().
+func UseContractMock(t *testing.T) *mocks.MockContractClient {
 	t.Helper()
-	contractStubMu.Lock()
-	prev := contractStubHandler
-	contractStubHandler = handler
-	contractStubMu.Unlock()
+	ctrl := gomock.NewController(t)
+	mock := mocks.NewMockContractClient(ctrl)
+
+	contractClientMu.Lock()
+	prev := contractClientCurrent
+	contractClientCurrent = mock
+	contractClientMu.Unlock()
 
 	t.Cleanup(func() {
-		contractStubMu.Lock()
-		contractStubHandler = prev
-		contractStubMu.Unlock()
+		contractClientMu.Lock()
+		contractClientCurrent = prev
+		contractClientMu.Unlock()
 	})
-}
-
-func defaultContractStub(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"allowed": true, "reason": "ok"})
+	return mock
 }
 
 /*
@@ -136,25 +159,12 @@ func TestMain(m *testing.M) {
 	repoTrip := storage.NewTripRepository(mu, testPool)
 	outboxRepo := storage.NewOutboxEventRepository(mu)
 
-	contractStubHandler = defaultContractStub
-	contractStubServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		contractStubMu.Lock()
-		h := contractStubHandler
-		contractStubMu.Unlock()
-		if h == nil {
-			defaultContractStub(w, r)
-			return
-		}
-		h(w, r)
-	}))
-
-	contractClient := client.NewClient(contractStubServer.URL)
-
 	infoUseCase := usecase.NewInfoUseCase()
 	tripUseCase := usecase.NewTripUseCase()
 
 	infoService := service.NewInfoService(infoUseCase, repo)
-	tripService := service.NewTripService(mu, testPool, repoTrip, outboxRepo, tripUseCase, contractClient)
+	// Contract: switchingContractClient → UseContractMock в StartTrip IT (лид: mock соседа, не httptest).
+	tripService := service.NewTripService(mu, testPool, repoTrip, outboxRepo, tripUseCase, switchingContractClient{})
 
 	server := api.NewServer(registry, validate, infoService, tripService) // ← add to service
 
@@ -181,10 +191,6 @@ func TestMain(m *testing.M) {
 
 	// === 3. Correct shutdown of resources ===
 	log.Println("=== Starting forced shutdown sequence ===")
-
-	if contractStubServer != nil {
-		contractStubServer.Close()
-	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
