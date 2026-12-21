@@ -32,10 +32,6 @@ import (
 const (
 	envFileName = ".env"
 
-	// outbox config
-	outboxPollIntervalMS = 1000
-	outboxBatchSize      = 50
-
 	// tracing
 	otelServiceNameDef      = "share-trip"
 	otelServiceVersionDef   = "1.0.0"
@@ -61,11 +57,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// read config
-	cfg := appConfigs.ReadDBConfig()
+	conf, err := config.LoadAppConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
 
-	// database
-	pool, err := storage.NewPool(ctx, cfg.DSN())
+	pool, err := storage.NewPool(ctx, conf.DatabaseDSN)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -116,8 +113,12 @@ func main() {
 	app.Use(middleware.Correlation(logger))
 	app.Use(api.NewHTTPMetricsMiddleware(metric))
 
-	// keycloak config
-	keycloakCfg := appConfigs.GetKeycloakConfig()
+	// keycloak config (required keys already checked by LoadAppConfig)
+	keycloakCfg := middleware.KeycloakConfig{
+		Issuer:       conf.KeycloakIssuer,
+		ClientID:     conf.KeycloakClientID,
+		ClientSecret: conf.KeycloakClientSecret,
+	}
 	appConfigs.LogKeycloakConfig(keycloakCfg)
 	appConfigs.LogContractConfig()
 
@@ -134,8 +135,8 @@ func main() {
 		metric,
 		kafkaProducer,
 		pool,
-		config.EnvDurationMS("OUTBOX_POLL_INTERVAL_MS", outboxPollIntervalMS),
-		config.EnvInt("OUTBOX_BATCH_SIZE", outboxBatchSize),
+		conf.KafkaOutboxPullIntervalDuration,
+		conf.KafkaOutboxBatchSize,
 	)
 	outboxDone := make(chan struct{})
 	go func() {
@@ -148,7 +149,7 @@ func main() {
 	// server (build server and setup routes)
 	validate := validator.New(validator.WithRequiredStructEnabled())
 
-	contractClient := clientContract.NewClient(config.ContractServiceURL())
+	contractClient := clientContract.NewClient(conf.ContractServiceURL)
 
 	repo := storage.NewRepoPg(pool)
 	repoTrip := storage.NewTripRepository(metric, pool)
@@ -165,8 +166,8 @@ func main() {
 	keycloakAuth := middleware.KeycloakRefreshTokenMiddleware(keycloakCfg)
 	server.SetupRoutes(app, keycloakAuth)
 
-	// app print registered routes
-	api.LogRegisteredRoutes(":8080")
+	listenAddr := ":" + conf.HTTPPort
+	api.LogRegisteredRoutes(listenAddr)
 
 	go func() {
 		<-ctx.Done()
@@ -177,7 +178,7 @@ func main() {
 		}
 	}()
 
-	err = app.Listen(":8080")
+	err = app.Listen(listenAddr)
 	stop()
 	<-outboxDone
 	if err != nil {
