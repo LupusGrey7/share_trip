@@ -3,40 +3,35 @@ package service
 import (
 	"context"
 
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"job4j.ru/share_trip/internal/clients/kafka"
 	"job4j.ru/share_trip/internal/observability/metrics"
-	"job4j.ru/share_trip/internal/outbox/domain"
 	"job4j.ru/share_trip/internal/outbox/usecase"
 )
 
-// BaseOutboxService — publisher calls this; Lock/Mark must share one TX.
+// BaseOutboxService — publisher calls this; lock + produce + mark run in one TX inside the service.
 type BaseOutboxService interface {
-	LockPendingTx(ctx context.Context, tx pgx.Tx, limit int) ([]*domain.Entity, error)
-	MarkSentTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) error
-	MarkFailedTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, err error) error
+	PublishPending(ctx context.Context, limit int) error
 }
 
 // OutboxService orchestrates outbox for the publisher (service → usecase → repo).
 type OutboxService struct {
-	metrics *metrics.Metrics
-	pool    *pgxpool.Pool
-	useCase *usecase.OutboxUseCase
+	metrics  *metrics.Metrics
+	pool     *pgxpool.Pool
+	useCase  *usecase.OutboxUseCase
+	producer kafka.TripEventProducer
 }
 
 func NewOutboxService(
 	m *metrics.Metrics,
 	pool *pgxpool.Pool,
 	useCase *usecase.OutboxUseCase,
+	producer kafka.TripEventProducer,
 ) *OutboxService {
 	return &OutboxService{
-		metrics: m,
-		pool:    pool,
-		useCase: useCase,
+		metrics:  m,
+		pool:     pool,
+		useCase:  useCase,
+		producer: producer,
 	}
-}
-
-func (o *OutboxService) Pool() *pgxpool.Pool {
-	return o.pool
 }

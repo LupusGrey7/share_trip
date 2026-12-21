@@ -1,3 +1,5 @@
+// Package app contains application-level initialization and configuration logic.
+
 package app
 
 import (
@@ -6,73 +8,25 @@ import (
 	"os"
 	"strings"
 
-	"github.com/go-playground/validator/v10"
-	"github.com/gofiber/fiber/v2"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/prometheus/client_golang/prometheus"
-	"job4j.ru/share_trip/config"
-	"job4j.ru/share_trip/internal/api"
-	cc "job4j.ru/share_trip/internal/clients/http/contract"
-	ccus "job4j.ru/share_trip/internal/clients/http/contract/usecase"
 	"job4j.ru/share_trip/internal/clients/kafka"
+	"job4j.ru/share_trip/internal/config"
 	"job4j.ru/share_trip/internal/middleware"
 	"job4j.ru/share_trip/internal/observability/logctx"
-	"job4j.ru/share_trip/internal/observability/metrics"
-	"job4j.ru/share_trip/internal/observability/tracing"
-	"job4j.ru/share_trip/internal/outbox"
-	outboxservice "job4j.ru/share_trip/internal/outbox/service"
-	outboxusecase "job4j.ru/share_trip/internal/outbox/usecase"
 	"job4j.ru/share_trip/internal/storage"
-	"job4j.ru/share_trip/internal/trip/service"
-	"job4j.ru/share_trip/internal/trip/usecase"
 )
 
-// BuildServer wires HTTP API and returns the outbox publisher (start with go p.Run(ctx)).
-func BuildServer(
-	app *fiber.App,
-	pool *pgxpool.Pool,
-	registry *prometheus.Registry,
-	m *metrics.Metrics,
-	keycloakCfg middleware.KeycloakConfig,
-	config config.Config,
-) *outbox.Publisher {
-	validate := validator.New(validator.WithRequiredStructEnabled())
+const (
+	appName                 = "share-trip"
+	kafkaBrokersPortDef     = "localhost:9092"
+	kafkaTopicTripEventsDef = "trip.events"
 
-	contractClient := cc.NewContractClient(config.ContractServiceURL)
+	keycloakIssuerDef   = "http://localhost:8087/realms/sharetrip"
+	keycloakClientIDDef = "sharetrip-api"
+)
 
-	repo := storage.NewRepoPg(pool)
-	repoTrip := storage.NewTripRepository(m, pool)
-	outboxRepo := storage.NewOutboxEventRepository(m)
-
-	infoUseCase := usecase.NewInfoUseCase()
-	contractUseCase := ccus.NewContractUsecase(contractClient)
-	tripUseCase := usecase.NewTripUseCase(contractUseCase)
-	outboxUC := outboxusecase.NewOutboxUseCase(outboxRepo)
-
-	infoService := service.NewInfoService(infoUseCase, repo)
-	tripService := service.NewTripService(m, pool, repoTrip, outboxRepo, tripUseCase)
-	outboxSvc := outboxservice.NewOutboxService(m, pool, outboxUC)
-
-	kafkaProducer := newKafkaProducer(config)
-	outboxPublisher := outbox.NewPublisher(
-		m,
-		kafkaProducer,
-		outboxSvc,
-		config.KafkaOutboxPullIntervalDuration,
-		config.KafkaOutboxBatchSize,
-	)
-
-	server := api.NewServer(registry, validate, infoService, tripService)
-
-	keycloakAuth := middleware.KeycloakRefreshTokenMiddleware(keycloakCfg)
-	server.SetupRoutes(app, keycloakAuth)
-
-	return outboxPublisher
-}
-
-func newKafkaProducer(config config.Config) kafka.TripEventProducer {
-	brokersCSV := config.KafkaBrokers
-	topic := config.KafkaTripEventsTopic
+func NewKafkaProducer() *kafka.Producer {
+	brokersCSV := config.Env("KAFKA_BROKERS", kafkaBrokersPortDef)
+	topic := config.Env("KAFKA_TOPIC_TRIP_EVENTS", kafkaTopicTripEventsDef)
 	brokers := strings.Split(brokersCSV, ",")
 	for i := range brokers {
 		brokers[i] = strings.TrimSpace(brokers[i])
@@ -80,32 +34,35 @@ func newKafkaProducer(config config.Config) kafka.TripEventProducer {
 	return kafka.NewProducer(brokers, topic)
 }
 
-func InitTracing(ctx context.Context) (*tracing.TracerProvider, error) {
-	return tracing.NewProvider(ctx, tracing.Config{
-		ServiceName:    config.Getenv("OTEL_SERVICE_NAME", "share-trip"),
-		ServiceVersion: config.Getenv("OTEL_SERVICE_VERSION", "1.0.0"),
-		Environment:    config.Getenv("OTEL_ENVIRONMENT", "local"),
-		Endpoint:       config.Getenv("OTEL_EXPORTER_ENDPOINT", "localhost:4319"),
-	})
-}
-
-// KeycloakFromConfig maps validated app config into middleware settings (no secrets logged here).
-func KeycloakFromConfig(cfg config.Config) middleware.KeycloakConfig {
-	return middleware.KeycloakConfig{
-		Issuer:       cfg.KeycloakIssuer,
-		ClientID:     cfg.KeycloakClientID,
-		ClientSecret: cfg.KeycloakClientSecret,
+func ReadDBConfig() storage.Config {
+	return storage.Config{
+		Host:     config.Env("DB_HOST", "localhost"),
+		Port:     config.EnvInt("DB_PORT", 6543),
+		User:     config.Env("DB_USER", "postgres"),
+		Password: config.Env("DB_PASSWORD", "password"),
+		DBName:   config.Env("DB_NAME", "share_trip"),
+		SSLMode:  config.Env("DB_SSLMODE", "disable"),
 	}
 }
 
-// LogContractConfig logs resolved Contract Service base URL (never secrets).
-func LogContractConfig(cfg config.Config) {
+// GetKeycloakConfig - get the keycloak config
+func GetKeycloakConfig() middleware.KeycloakConfig {
+	return middleware.KeycloakConfig{
+		Issuer:       config.Env("KEYCLOAK_ISSUER", keycloakIssuerDef),
+		ClientID:     config.Env("KEYCLOAK_CLIENT_ID", keycloakClientIDDef),
+		ClientSecret: config.Env("KEYCLOAK_CLIENT_SECRET", ""),
+	}
+}
+
+// LogContractConfig logs resolved Contract Service base URL (from .env or default).
+func LogContractConfig() {
 	logctx.Logger(context.Background()).Info("contract service config",
-		slog.String("url", cfg.ContractServiceURL),
+		slog.String("url", config.ContractServiceURL()),
+		slog.String("env_var", config.ContractServiceEnv),
 	)
 }
 
-// LogKeycloakConfig logs issuer/client_id and secret length only (not the secret value).
+// LogKeycloakConfig - log the keycloak config
 func LogKeycloakConfig(keycloakCfg middleware.KeycloakConfig) {
 	cwd, _ := os.Getwd()
 	logctx.Logger(context.Background()).Info("keycloak config",
@@ -114,4 +71,9 @@ func LogKeycloakConfig(keycloakCfg middleware.KeycloakConfig) {
 		slog.Int("secret_len", len(keycloakCfg.ClientSecret)),
 		slog.String("cwd", cwd),
 	)
+	if keycloakCfg.ClientSecret == "" || keycloakCfg.ClientSecret == "secret" {
+		logctx.Logger(context.Background()).
+			Error("KEYCLOAK_CLIENT_SECRET empty or placeholder 'secret' — save real secret in .env, then: " +
+				"Remove-Item Env:KEYCLOAK_CLIENT_SECRET; make run")
+	}
 }

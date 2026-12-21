@@ -1,4 +1,4 @@
-// configs for resty client
+// config for resty client
 package config
 
 import (

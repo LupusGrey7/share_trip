@@ -9,20 +9,34 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/go-playground/validator/v10"
 	"github.com/prometheus/client_golang/prometheus"
-	"go.opentelemetry.io/otel/trace"
+	clientContract "job4j.ru/share_trip/internal/clients/http/contract"
 	"job4j.ru/share_trip/internal/observability/metrics"
 	"job4j.ru/share_trip/internal/observability/tracing"
+	"job4j.ru/share_trip/internal/trip/service"
+	"job4j.ru/share_trip/internal/trip/usecase"
 
 	"job4j.ru/share_trip/internal/middleware"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/log"
 	"github.com/joho/godotenv"
-	"job4j.ru/share_trip/config"
 	"job4j.ru/share_trip/internal/api"
-	appConfig "job4j.ru/share_trip/internal/app"
+	appConfigs "job4j.ru/share_trip/internal/app"
+	"job4j.ru/share_trip/internal/config"
+	"job4j.ru/share_trip/internal/outbox"
 	"job4j.ru/share_trip/internal/storage"
+)
+
+const (
+	envFileName = ".env"
+
+	// tracing
+	otelServiceNameDef      = "share-trip"
+	otelServiceVersionDef   = "1.0.0"
+	otelEnvironmentDef      = "local"
+	otelExporterEndpointDef = "localhost:4319"
 )
 
 // init is invoked before main()
@@ -30,9 +44,9 @@ import (
 // Pass outdated KEYCLOAK_CLIENT_SECRET from OS env; Overload overrides the file.
 func init() {
 	cwd, err := os.Getwd()
-	envFile := ".env"
+	envFile := envFileName
 	if err == nil {
-		envFile = filepath.Join(cwd, ".env")
+		envFile = filepath.Join(cwd, envFileName)
 	}
 	if loadErr := godotenv.Overload(envFile); loadErr != nil {
 		log.Infof("No .env file at %s: %v", envFile, loadErr)
@@ -59,7 +73,7 @@ func main() {
 	}
 	log.Info("Connected to database successfully")
 
-	logger, logFile, err := appConfig.NewLogger()
+	logger, logFile, err := appConfigs.NewLogger()
 	if err != nil {
 		panic(err)
 	}
@@ -70,46 +84,90 @@ func main() {
 		}
 	}(logFile)
 
+	// metrics
 	registry := prometheus.NewRegistry()
-	m := metrics.New(registry)
+	metric := metrics.New(registry)
 
-	tp, err := appConfig.InitTracing(ctx)
+	// tracing
+	tp, err := tracing.NewProvider(ctx, tracing.Config{
+		ServiceName:    config.Env("OTEL_SERVICE_NAME", otelServiceNameDef),
+		ServiceVersion: config.Env("OTEL_SERVICE_VERSION", otelServiceVersionDef),
+		Environment:    config.Env("OTEL_ENVIRONMENT", otelEnvironmentDef),
+		Endpoint:       config.Env("OTEL_EXPORTER_ENDPOINT", otelExporterEndpointDef),
+	})
 	if err != nil {
-		log.Error("init tracing failed", "error", err)
-		os.Exit(1)
+		log.Fatalf("init tracing failed: %v", err)
 	}
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if shutdownErr := tp.Shutdown(shutdownCtx); shutdownErr != nil {
-			log.Error("shutdown tracing failed", "error", shutdownErr)
+			log.Errorf("shutdown tracing failed: %v", shutdownErr)
 		}
 	}()
 
+	// fiber app
 	app := fiber.New()
 	app.Use(tracing.NewFiberMiddleware())
-	app.Use(func(c *fiber.Ctx) error {
-		reqCtx := c.UserContext()
-		traceID := trace.SpanFromContext(reqCtx).SpanContext().TraceID().String()
-		c.Set("X-Request-ID", traceID)
-		c.Locals("requestid", traceID)
-		return c.Next()
-	})
+	app.Use(middleware.TraceIDHeader())
 	app.Use(middleware.Correlation(logger))
-	app.Use(api.NewHTTPMetricsMiddleware(m))
+	app.Use(api.NewHTTPMetricsMiddleware(metric))
 
-	keycloakCfg := appConfig.KeycloakFromConfig(conf)
-	appConfig.LogKeycloakConfig(keycloakCfg)
-	appConfig.LogContractConfig(conf)
+	// keycloak config (required keys already checked by LoadAppConfig)
+	keycloakCfg := middleware.KeycloakConfig{
+		Issuer:       conf.KeycloakIssuer,
+		ClientID:     conf.KeycloakClientID,
+		ClientSecret: conf.KeycloakClientSecret,
+	}
+	appConfigs.LogKeycloakConfig(keycloakCfg)
+	appConfigs.LogContractConfig()
 
-	outboxPublisher := appConfig.BuildServer(app, pool, registry, m, keycloakCfg, conf)
+	// producer
+	kafkaProducer := appConfigs.NewKafkaProducer()
+	defer func() {
+		if err := kafkaProducer.Close(); err != nil {
+			log.Errorf("failed to close kafka producer: %v", err)
+		}
+	}()
+
+	// outbox publisher
+	outboxPublisher := outbox.NewOutboxPublisher(
+		metric,
+		kafkaProducer,
+		pool,
+		conf.KafkaOutboxPullIntervalDuration,
+		conf.KafkaOutboxBatchSize,
+	)
+	outboxDone := make(chan struct{})
 	go func() {
+		defer close(outboxDone)
 		if runErr := outboxPublisher.Run(ctx); runErr != nil && !errors.Is(runErr, context.Canceled) {
 			log.Errorf("outbox publisher stopped: %v", runErr)
 		}
 	}()
 
-	api.LogRegisteredRoutes(":" + conf.HTTPPort)
+	// server (build server and setup routes)
+	validate := validator.New(validator.WithRequiredStructEnabled())
+
+	contractClient := clientContract.NewClient(conf.ContractServiceURL)
+
+	repo := storage.NewRepoPg(pool)
+	repoTrip := storage.NewTripRepository(metric, pool)
+	outboxRepo := storage.NewOutboxEventRepository(metric)
+
+	infoUseCase := usecase.NewInfoUseCase()
+	tripUseCase := usecase.NewTripUseCase()
+
+	infoService := service.NewInfoService(infoUseCase, repo)
+	tripService := service.NewTripService(metric, pool, repoTrip, outboxRepo, tripUseCase, contractClient)
+
+	server := api.NewServer(registry, validate, infoService, tripService)
+
+	keycloakAuth := middleware.KeycloakRefreshTokenMiddleware(keycloakCfg)
+	server.SetupRoutes(app, keycloakAuth)
+
+	listenAddr := ":" + conf.HTTPPort
+	api.LogRegisteredRoutes(listenAddr)
 
 	go func() {
 		<-ctx.Done()
@@ -120,8 +178,10 @@ func main() {
 		}
 	}()
 
-	err = app.Listen(":" + conf.HTTPPort)
+	err = app.Listen(listenAddr)
+	stop()
+	<-outboxDone
 	if err != nil {
-		log.Fatal("failed to listen: %v", err)
+		log.Fatalf("failed to listen: %v", err)
 	}
 }

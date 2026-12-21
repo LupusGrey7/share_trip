@@ -8,7 +8,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-type ConfigDB struct {
+type Config struct {
 	Host     string
 	Port     int
 	User     string
@@ -17,9 +17,7 @@ type ConfigDB struct {
 	SSLMode  string
 }
 
-// DSN builds a postgres URL. App runtime prefers DATABASE_DSN from config.LoadAppConfig;
-// this helper remains for ad-hoc / migrate tooling if needed.
-func (c ConfigDB) DSN() string {
+func (c Config) DSN() string {
 	ssl := c.SSLMode
 	if ssl == "" {
 		ssl = "disable"
